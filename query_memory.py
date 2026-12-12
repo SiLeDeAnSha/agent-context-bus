@@ -329,12 +329,15 @@ def render_memory_index(
     catalog: ProjectCatalog | None = None,
     live_days: list[dict[str, Any]] | None = None,
     active_decisions: list[dict[str, Any]] | None = None,
+    _counts: dict[str, int] | None = None,
 ) -> str:
     ordered_days = sorted(days, key=lambda d: str(d.get("workday", "")))
     archived_workdays = {str(d.get("workday", "")) for d in ordered_days}
     catalog = catalog if catalog is not None else ProjectCatalog(ordered_days)
     work_projs = aggregate_projects(ordered_days, scope="work", catalog=catalog)
     personal_projs = aggregate_projects(ordered_days, scope="personal", catalog=catalog)
+    if _counts is not None:
+        _counts.update(work_projects=len(work_projs), personal_projects=len(personal_projs))
     all_projs = sorted(
         work_projs + personal_projs,
         key=lambda r: (r["last_date"], r["total_hours"], r["project"]),
@@ -509,27 +512,21 @@ def generate_memory_index(
         live_days = multi_machine.load_merged_live_days(data_dir, archived_workdays=archived)
     if active_decisions is None and data_dir:
         active_decisions = dec_mod.query_decisions(data_dir, limit=12)
+    counts: dict[str, int] = {}
     content = render_memory_index(
-        days,
+        ordered,
+        _counts=counts,
         tz_name=tz_name,
         catalog=catalog,
         live_days=live_days,
         active_decisions=active_decisions,
     )
-    out_dir = os.path.dirname(os.path.abspath(target))
-    os.makedirs(out_dir, exist_ok=True)
-    tmp_path = target + ".tmp.md"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, target)
-
-    work_cnt = len(aggregate_projects(ordered, scope="work", catalog=catalog))
-    personal_cnt = len(aggregate_projects(ordered, scope="personal", catalog=catalog))
+    # Hooks and scheduled jobs can publish concurrently. Never share a staging name.
+    multi_machine.atomic_write_text(target, content)
     return {
         "path": target,
         "days": len(ordered),
-        "work_projects": work_cnt,
-        "personal_projects": personal_cnt,
+        **counts,
         "live_days": len(live_days or []),
         "bytes": len(content.encode("utf-8")),
     }
@@ -638,6 +635,13 @@ def query_project_timeline(
     exact_match = catalog.lookup(project_query) if query_key in catalog.confirmed_names or query_key in catalog.by_id else None
     entries: list[dict[str, Any]] = []
     matched_projects: dict[str, dict] = {}
+    # Compare lexical paths without probing or mounting a remote volume.
+    path_matches = set()
+    if exact_match is None and project_query.strip().startswith(("/", "~/")):
+        norm = lambda p: os.path.normpath(os.path.expanduser(p))
+        path = norm(project_query.strip())
+        path_matches = {k for k, project in catalog.projects.items()
+                        if any(norm(p) == path for p in project["paths"])}
 
     for d in sorted(days, key=lambda x: str(x.get("workday", "")), reverse=not asc):
         wd = str(d.get("workday", ""))
@@ -654,7 +658,7 @@ def query_project_timeline(
             if exact_match is not None:
                 matched = identity["project_id"] == exact_match["project_id"]
             else:
-                matched = any(matches_terms(name_key(label), terms)
+                matched = identity["project_id"] in path_matches or any(matches_terms(name_key(label), terms)
                               for label in [identity["project"], *identity["aliases"]])
             if matched:
                 matched_projects[identity["project_id"]] = identity
