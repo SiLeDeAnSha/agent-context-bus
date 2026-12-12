@@ -76,18 +76,26 @@ def _clean_tags(tags: list[str] | str | None) -> list[str]:
     return out[:12]
 
 
+class DecisionStoreError(ValueError):
+    """A present but invalid store is never permission to initialize a new one."""
+
+
 def load_decisions_store(data_dir: str) -> dict[str, Any]:
     path = decisions_path(data_dir)
-    if not os.path.exists(path):
-        return {"version": 1, "decisions": []}
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("decisions"), list):
-            return {"version": int(data.get("version") or 1), "decisions": list(data["decisions"])}
-    except Exception:
-        pass
-    return {"version": 1, "decisions": []}
+    except FileNotFoundError:
+        if os.path.islink(path):
+            raise DecisionStoreError("decisions.json 链接失效，拒绝覆盖。")
+        return {"version": 1, "decisions": []}
+    except (OSError, ValueError) as exc:
+        raise DecisionStoreError("decisions.json 不可读，已保留原文件。请检查权限或从备份恢复。") from exc
+    rows = data.get("decisions") if isinstance(data, dict) else None
+    if (not isinstance(rows, list) or type(data.get("version", 1)) is not int
+            or any(not isinstance(row, dict) or not row.get("id") for row in rows)):
+        raise DecisionStoreError("decisions.json 结构异常，拒绝覆盖。请从备份恢复。")
+    return {"version": data.get("version", 1), "decisions": rows}
 
 
 def save_decisions_store(data_dir: str, store: dict[str, Any]) -> None:
@@ -420,6 +428,8 @@ def ingest_candidate_decisions(
                 cfg=cfg,
             )
             created.append(item)
+        except DecisionStoreError:
+            raise
         except ValueError:
             continue
     return created

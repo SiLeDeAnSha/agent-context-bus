@@ -16,6 +16,8 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+import decisions as dec_mod
+import multi_machine
 import query_memory
 from project_identity import ProjectCatalog, load_registry
 from provenance import SOURCE_PENDING, format_sources, verify_day_sources
@@ -884,44 +886,51 @@ def update_split_workbooks(
 def sync_json_indexes(days: list[dict[str, Any]], data_dir: str | None = None) -> dict[str, int]:
     """Merge incoming day payloads into monthly summary_<YYYY-MM>.json and summary_all_history.json."""
     target_data = data_dir or os.path.join(BASE_DIR, "data")
+    with multi_machine.file_lock(os.path.join(target_data, ".summary_indexes.lock")):
+        return _sync_json_indexes_locked(days, target_data)
+
+
+def _sync_json_indexes_locked(days: list[dict[str, Any]], target_data: str) -> dict[str, int]:
     months_dir = os.path.join(target_data, "months")
-    os.makedirs(months_dir, exist_ok=True)
     master_path = os.path.join(target_data, "summary_all_history.json")
-
-    by_day: dict[str, dict[str, Any]] = {}
-    if os.path.exists(master_path):
-        with open(master_path, "r", encoding="utf-8") as f:
-            for d in normalize_days_payload(json.load(f)):
-                by_day[str(d["workday"])] = d
-    for m_path in sorted(glob.glob(os.path.join(months_dir, "summary_*.json"))):
-        with open(m_path, "r", encoding="utf-8") as f:
-            for d in normalize_days_payload(json.load(f)):
-                by_day[str(d["workday"])] = d
-
-    touched_months: set[str] = set()
+    # A partial recovery view must never be written over a damaged master.
+    # Import month-only legacy entries, but master wins on duplicate dates.
+    previous_months = {
+        os.path.basename(path)[8:-5]: query_memory.read_summary_days(path)
+        for path in sorted(glob.glob(os.path.join(months_dir, "summary_*.json")))
+    }
+    by_day = {str(d["workday"]): d for rows in previous_months.values() for d in rows}
+    try:
+        master_days = query_memory.read_summary_days(master_path)
+    except FileNotFoundError:
+        if os.path.islink(master_path):
+            raise
+    else:
+        by_day.update((str(d["workday"]), d) for d in master_days)
+    touched_months = set()
     for d in days:
         wd = str(d["workday"])
         by_day[wd] = d
         touched_months.add(wd[:7])
 
+    ordered_all = [by_day[wd] for wd in sorted(by_day)]
     by_month: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for wd in sorted(by_day.keys()):
-        by_month[wd[:7]].append(by_day[wd])
-
-    for ym in sorted(touched_months):
-        m_fp = os.path.join(months_dir, f"summary_{ym}.json")
-        with open(m_fp, "w", encoding="utf-8") as f:
-            json.dump({"month": ym, "days": by_month.get(ym, [])}, f, ensure_ascii=False, indent=2)
-
-    ordered_all = [by_day[wd] for wd in sorted(by_day.keys())]
-    with open(master_path, "w", encoding="utf-8") as f:
-        json.dump({"days": ordered_all}, f, ensure_ascii=False, indent=2)
+    for d in ordered_all:
+        by_month[str(d["workday"])[:7]].append(d)
+    # Single-file atomicity, not a multi-file transaction. Commit master first;
+    # after interruption the next sync repairs outdated month projections.
+    multi_machine.atomic_write_json(master_path, {"days": ordered_all})
+    for ym, rows in by_month.items():
+        if ym in touched_months or previous_months.get(ym) != rows:
+            path = os.path.join(months_dir, f"summary_{ym}.json")
+            multi_machine.atomic_write_json(path, {"month": ym, "days": rows})
+            touched_months.add(ym)
     try:
-        import decisions as dec_mod
-
         for d in days:
             if d.get("candidate_decisions"):
                 dec_mod.ingest_candidate_decisions(target_data, ordered_all, d)
+    except dec_mod.DecisionStoreError:
+        raise
     except Exception:
         pass
     try:

@@ -207,7 +207,7 @@ def _structured_fingerprint(data_dir: str) -> str:
     for fp in candidates:
         try:
             st = os.stat(fp)
-            parts.append(f"{os.path.relpath(fp, data_dir)}:{int(st.st_mtime)}:{st.st_size}")
+            parts.append(f"{os.path.relpath(fp, data_dir)}:{st.st_mtime_ns}:{st.st_ino}:{st.st_size}")
         except OSError:
             continue
     return "|".join(parts)
@@ -338,10 +338,15 @@ def sync_live_to_fts(data_dir: str, live_day: dict[str, Any]) -> int:
             rows = _build_live_doc_rows(live_day)
             _upsert_docs(conn, rows)
             _rebuild_fts_tables(conn, trigram_ok)
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('structured_fp', ?)",
-                (_structured_fingerprint(data_dir),),
-            )
+            # A one-day refresh cannot certify changes to decisions, archives,
+            # project aliases, or a different day. Only fast-forward this day.
+            old = conn.execute("SELECT value FROM meta WHERE key='structured_fp'").fetchone()
+            current = _structured_fingerprint(data_dir)
+            def other_sources(fp: str) -> list[str]:
+                return [entry for entry in fp.split("|")
+                        if entry and os.path.basename(entry.split(":", 1)[0]) != f"live_{wd}.json"]
+            if old and other_sources(old["value"]) == other_sources(current):
+                conn.execute("UPDATE meta SET value=? WHERE key='structured_fp'", (current,))
             conn.commit()
             return len(rows)
         finally:
@@ -359,6 +364,7 @@ def rebuild_structured_index(
     import multi_machine
     import query_memory
 
+    source_fp = _structured_fingerprint(data_dir)
     if days is None:
         days = query_memory.load_all_days(data_dir)
     if catalog is None:
@@ -514,7 +520,7 @@ def rebuild_structured_index(
             _rebuild_fts_tables(conn, trigram_ok)
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('structured_fp', ?)",
-                (_structured_fingerprint(data_dir),),
+                (source_fp,),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('structured_updated_at', ?)",
@@ -912,6 +918,12 @@ def search(
         if vp.available() and docs_by_id:
             pass  # Extension point for optional dense reranking
 
+        # The derived DB can outlive a forget/supersede or a cache refresh.
+        # Never return a stale decision, even if a caller skips index refresh.
+        decision_lookup = {}
+        if any(doc["doc_type"] == "decision" for doc in docs_by_id.values()):
+            import decisions
+            decision_lookup = {str(d["id"]): d for d in decisions.load_decisions_store(data_dir)["decisions"]}
         ranked: list[tuple[float, dict[str, Any]]] = []
         for did, base_score in rrf_scores.items():
             doc = docs_by_id[did]
@@ -923,6 +935,10 @@ def search(
                 payload = json.loads(doc["payload_json"])
             except Exception:
                 payload = {}
+            if doc["doc_type"] == "decision":
+                current = decision_lookup.get(str(doc["session_id"]))
+                if not current or current.get("status") == "forgotten" or current != payload:
+                    continue
             ranked.append(
                 (
                     final_score,

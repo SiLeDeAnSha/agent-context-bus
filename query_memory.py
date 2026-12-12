@@ -64,22 +64,35 @@ def normalize_days_payload(data: Any) -> list[dict[str, Any]]:
     return []
 
 
+def read_summary_days(path: str) -> list[dict[str, Any]]:
+    """Reject malformed containers instead of silently turning them into empty archives."""
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    days = normalize_days_payload(data)
+    if not days and not (data == [] or isinstance(data, dict) and data.get("days") == []):
+        raise ValueError(f"Invalid summary container: {os.path.basename(path)}")
+    if any(not isinstance(day, dict) or not day.get("workday") for day in days):
+        raise ValueError(f"Invalid summary day: {os.path.basename(path)}")
+    return days
+
+
 def load_all_days(data_dir: str = DEFAULT_DATA_DIR) -> list[dict[str, Any]]:
     master_path = os.path.join(data_dir, "summary_all_history.json")
     by_day: dict[str, dict[str, Any]] = {}
-    if os.path.exists(master_path):
-        with open(master_path, "r", encoding="utf-8") as f:
-            for d in normalize_days_payload(json.load(f)):
-                if d.get("workday"):
-                    by_day[str(d["workday"])] = d
-    else:
-        months_dir = os.path.join(data_dir, "months")
-        for fp in sorted(glob.glob(os.path.join(months_dir, "summary_*.json"))):
-            with open(fp, "r", encoding="utf-8") as f:
-                for d in normalize_days_payload(json.load(f)):
-                    if d.get("workday"):
-                        by_day[str(d["workday"])] = d
-    return [by_day[k] for k in sorted(by_day.keys())]
+    try:
+        rows = read_summary_days(master_path)
+    except (OSError, ValueError) as exc:
+        months = sorted(glob.glob(os.path.join(data_dir, "months", "summary_*.json")))
+        if not months and not isinstance(exc, FileNotFoundError):
+            raise
+        rows = [day for path in months for day in read_summary_days(path)]
+        if not isinstance(exc, FileNotFoundError):
+            if not rows:
+                raise
+            print("[recovery] 主索引不可读，暂用月度副本；可能不完整，未覆盖原文件。", file=sys.stderr)
+    for day in rows:
+        by_day[str(day["workday"])] = day
+    return [by_day[k] for k in sorted(by_day)]
 
 
 def project_candidates(data_dir: str) -> list[dict[str, Any]]:
@@ -751,7 +764,8 @@ def query_keyword(
             fts_results = search_fts.search(
                 data_dir,
                 keyword,
-                doc_types=("work_item", "life_item", "live_note", "live_session", "live_git", "decision"),
+                doc_types=(("work_item", "life_item") if date_bounds else ())
+                          + ("live_note", "live_session", "live_git", "decision"),
                 scope=scope,
                 status_filter=status_filter,
                 machine_filter=machine_filter,
@@ -774,7 +788,7 @@ def query_keyword(
                     if str(p.get("workday") or "") not in archived:
                         live_fts.append(p)
                 elif dt == "work_item":
-                    if allowed_days and str(p.get("workday") or "") not in allowed_days:
+                    if str(p.get("workday") or "") not in allowed_days:
                         continue
                     ident = catalog.for_item(p)
                     hits_fts.append(
@@ -796,7 +810,7 @@ def query_keyword(
                         }
                     )
                 elif dt == "life_item":
-                    if allowed_days and str(p.get("workday") or "") not in allowed_days:
+                    if str(p.get("workday") or "") not in allowed_days:
                         continue
                     hits_fts.append(
                         {
@@ -1906,4 +1920,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (dec_mod.DecisionStoreError, RuntimeError) as exc:
+        sys.exit(f"ERROR: {exc}")

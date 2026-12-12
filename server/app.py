@@ -734,6 +734,13 @@ def make_handler(state: HubState) -> type[BaseHTTPRequestHandler]:
             return True
 
         def do_GET(self) -> None:
+            try:
+                self._handle_get()
+            except dec_mod.DecisionStoreError as exc:
+                # Do not return an empty bundle or trigger offline cache failover.
+                self._send_json(409, {"error": "decision_store_invalid", "message": str(exc)})
+
+        def _handle_get(self) -> None:
             parsed = urlparse.urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
             qs = {k: v[-1] for k, v in urlparse.parse_qs(parsed.query).items()}
